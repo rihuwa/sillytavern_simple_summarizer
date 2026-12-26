@@ -1,0 +1,26 @@
+#sa_banner {
+    position: fixed;
+    top: calc(env(safe-area-inset-top, 0px) + 45px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 100000;
+    box-sizing: border-box;
+    width: min(92vw, 560px);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px;
+    border: 2px solid #e0a526;
+    border-radius: 10px;
+    background: #1f1f23;
+    color: #fff;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.6);
+}
+#sa_banner.sa-done { border-color: #4caf50; }
+#sa_banner.sa-error { border-color: #e5534b; }
+#sa_banner .sa-text { flex: 1; }
+#sa_banner .menu_button { width: auto; margin: 0; color: #fff; }
+.sa-settings label { display: block; margin-top: 6px; }
+.sa-settings label.checkbox_label { display: flex; }
+.sa-settings textarea { min-height: 120px; }
+.sa-preview { opacity: 0.8; margin: 6px 0; }
