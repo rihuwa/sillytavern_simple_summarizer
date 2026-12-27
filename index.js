@@ -34,6 +34,10 @@ const DEFAULTS = {
     includeSummaries: false,
     selectBy: 'count',
     keepRecent: 4,
+    mergeCount: 5,
+    mergeCard: false,
+    keepSummaries: 3,
+    mergePrompt: DEFAULT_PROMPT,
 };
 
 // Lorebook and naming are remembered per chat, so one story never writes into another's book.
@@ -89,7 +93,8 @@ function nextEntry(book, prefix, start) {
         const title = String(entry.comment ?? '').trim();
         if (!title.startsWith(`${prefix}_`)) continue;
         const rest = title.slice(prefix.length + 1);
-        if (pattern.test(rest)) next = Math.max(next, suffixToNumber(rest) + 1);
+        const last = rest.split(' to ').pop();
+        if (pattern.test(last)) next = Math.max(next, suffixToNumber(last) + 1);
     }
     return { name: `${prefix}_${numberToSuffix(next, start)}`, number: next };
 }
@@ -167,8 +172,8 @@ async function earlierSummaries(lorebook, prefix, start) {
     const pattern = /^\d+$/.test(start) ? /^\d+$/ : /^[A-Za-z]{1,3}$/;
     return Object.values(book.entries)
         .map(e => ({ entry: e, rest: String(e.comment ?? '').trim().slice(prefix.length + 1) }))
-        .filter(({ entry, rest }) => !entry.disable && String(entry.comment ?? '').trim().startsWith(`${prefix}_`) && pattern.test(rest))
-        .sort((a, b) => suffixToNumber(a.rest) - suffixToNumber(b.rest))
+        .filter(({ entry, rest }) => !entry.disable && String(entry.comment ?? '').trim().startsWith(`${prefix}_`) && rest.split(' to ').every(part => pattern.test(part)))
+        .sort((a, b) => suffixToNumber(a.rest.split(' to ')[0]) - suffixToNumber(b.rest.split(' to ')[0]))
         .map(({ entry }) => entry.content)
         .join('\n\n');
 }
@@ -384,7 +389,7 @@ async function addEntry(lorebook, prefix, suffix, summary) {
 
     // The name heads the entry so the model can tell the order of the story.
     // Drop any heading the model copied from earlier summaries.
-    const content = `[${name}]\n${summary.replace(/^(\s*\[[^\]\n]*_(?:[A-Za-z]{1,3}|\d+)\]\s*)+/, '')}`;
+    const content = `[${name}]\n${stripHeading(summary)}`;
 
     book.entries[uid] = {
         uid,
@@ -422,6 +427,103 @@ async function addEntry(lorebook, prefix, suffix, summary) {
 
     context.reloadWorldInfoEditor(lorebook);
     return name;
+}
+
+// ---------- consolidation ----------
+
+/** Active single summaries (not already consolidated), oldest first. */
+function singleSummaries(book, prefix, start) {
+    const pattern = /^\d+$/.test(start) ? /^\d+$/ : /^[A-Za-z]{1,3}$/;
+    return Object.values(book.entries)
+        .filter(e => !e.disable && String(e.comment ?? '').trim().startsWith(`${prefix}_`))
+        .map(entry => ({ entry, suffix: String(entry.comment).trim().slice(prefix.length + 1) }))
+        .filter(({ suffix }) => pattern.test(suffix))
+        .sort((a, b) => suffixToNumber(a.suffix) - suffixToNumber(b.suffix));
+}
+
+const stripHeading = text => String(text).replace(/^(\s*\[[^\]\n]*_(?:[A-Za-z]{1,3}|\d+)(?: to (?:[A-Za-z]{1,3}|\d+))?\]\s*)+/, '');
+
+async function consolidate() {
+    if (running) return;
+    const context = ctx();
+    const options = settings();
+    const { lorebook, prefix: rawPrefix, suffix } = chatSettings();
+    const prefix = rawPrefix.trim();
+    const warn = (text) => banner('error', `Story Archivist: ${text}`);
+
+    if (!context.getCurrentChatId()) return warn('Open a chat first.');
+    if (isReplying()) return warn('Wait for the current reply to finish.');
+    if (!context.getWorldInfoNames().includes(lorebook)) return warn('Choose a lorebook in the extension settings.');
+    if (!prefix) return warn('Enter a name prefix in the extension settings.');
+    if (!Number.isInteger(options.mergeCount) || options.mergeCount < 2) return warn('Consolidate at least 2 summaries.');
+
+    running = true;
+    try {
+        const chatId = context.getCurrentChatId();
+        const book = await context.loadWorldInfo(lorebook);
+        if (!book?.entries) throw new Error(`Could not open the lorebook "${lorebook}".`);
+        const singles = singleSummaries(book, prefix, suffix.trim());
+        const older = singles.slice(0, Math.max(0, singles.length - options.keepSummaries));
+        if (older.length < options.mergeCount) {
+            throw new Error(`Need ${options.mergeCount} older summaries, but there are only ${older.length}.`);
+        }
+        const sources = older.slice(0, options.mergeCount)
+            .map(x => ({ uid: x.entry.uid, suffix: x.suffix, content: x.entry.content }));
+        const name = `${prefix}_${sources[0].suffix} to ${sources.at(-1).suffix}`;
+
+        banner('working', `Consolidating ${sources.length} summaries into "${name}"...`);
+        let request = sources.map(x => stripHeading(x.content)).join('\n\n');
+        let systemPrompt = options.mergePrompt.replace(/\{\{char\}\}/gi, 'The Archivist').replace(/\{\{user\}\}/gi, 'The user');
+        const card = options.mergeCard ? await characterCards(chatSettings().cardType) : '';
+        if (card) {
+            request = `<background>\n<character_card>\n${card}\n</character_card>\n</background>\n\n<material>\n${request}\n</material>`;
+            systemPrompt += BACKGROUND_NOTE;
+        }
+        const raw = await context.generateRaw({
+            systemPrompt,
+            prompt: request,
+            responseLength: options.maxTokens > 0 ? options.maxTokens : null,
+            trimNames: false,
+        });
+        const parsed = context.parseReasoningFromString(raw, { strict: false });
+        const summary = stripHeading(String(parsed ? parsed.content : raw).trim());
+        if (!summary) throw new Error('The model returned an empty summary.');
+
+        while (isReplying()) await new Promise(resolve => setTimeout(resolve, 500));
+        if (ctx().getCurrentChatId() !== chatId) throw new Error('The chat changed while consolidating.');
+
+        // Reload so edits made while the model was working are not overwritten.
+        const fresh = structuredClone(await ctx().loadWorldInfo(lorebook));
+        if (sources.some(x => fresh.entries[x.uid]?.content !== x.content || fresh.entries[x.uid].disable)) {
+            throw new Error('The summaries changed while consolidating.');
+        }
+        let uid = 0;
+        while (uid in fresh.entries) uid++;
+        const content = `[${name}]\n${summary}`;
+        fresh.entries[uid] = { ...fresh.entries[sources[0].uid], uid, comment: name, content, disable: false, displayIndex: uid };
+        // Originals are switched off, not deleted, so this can be undone.
+        for (const x of sources) fresh.entries[x.uid].disable = true;
+
+        await ctx().saveWorldInfo(lorebook, fresh, true);
+        const response = await fetch('/api/worldinfo/get', {
+            method: 'POST',
+            headers: ctx().getRequestHeaders(),
+            body: JSON.stringify({ name: lorebook }),
+            cache: 'no-cache',
+        });
+        const saved = response.ok ? await response.json() : null;
+        if (saved?.entries?.[uid]?.content !== content) throw new Error('The consolidated entry could not be saved. Check the lorebook.');
+
+        ctx().reloadWorldInfoEditor(lorebook);
+        banner('done', `Saved "${name}" and disabled the ${sources.length} original entries.`);
+    } catch (error) {
+        console.error('[Story Archivist]', error);
+        let reason = error?.message || error?.error?.message || String(error);
+        if (/cancel|abort|stop/i.test(reason)) reason = 'Cancelled.';
+        warn(reason);
+    } finally {
+        running = false;
+    }
 }
 
 // ---------- settings panel ----------
@@ -472,6 +574,10 @@ function refreshPanel() {
     $('#sa_summaries').prop('checked', options.includeSummaries);
     $('#sa_max_tokens').val(options.maxTokens);
     $('#sa_prompt').val(options.prompt);
+    $('#sa_merge_count').val(options.mergeCount);
+    $('#sa_keep_summaries').val(options.keepSummaries);
+    $('#sa_merge_prompt').val(options.mergePrompt);
+    $('#sa_merge_card').prop('checked', options.mergeCard);
     updatePreview();
 }
 
@@ -538,6 +644,16 @@ function addPanel() {
           <div id="sa_reset" class="menu_button">Reset prompt</div>
           <div id="sa_preview" class="sa-preview"></div>
           <div id="sa_run" class="menu_button">Summarize now</div>
+          <hr>
+          <b>Consolidate older summaries</b>
+          <label for="sa_merge_count">Summaries to merge at once</label>
+          <input id="sa_merge_count" class="text_pole" type="number" min="2" step="1">
+          <label for="sa_keep_summaries">Latest summaries to leave untouched</label>
+          <input id="sa_keep_summaries" class="text_pole" type="number" min="0" step="1">
+          <label class="checkbox_label"><input id="sa_merge_card" type="checkbox"><span>Send character card as background when consolidating</span></label>
+          <label for="sa_merge_prompt">Consolidation prompt</label>
+          <textarea id="sa_merge_prompt" class="text_pole"></textarea>
+          <div id="sa_merge" class="menu_button">Consolidate now</div>
         </div>
       </div>
     </div>`);
@@ -567,6 +683,11 @@ function addPanel() {
     $('#sa_prefix').on('change', function () { saveChatSetting('prefix', this.value.trim()); });
     $('#sa_suffix').on('change', function () { saveChatSetting('suffix', this.value.trim()); });
     $('#sa_run').on('click', () => summarize());
+    $('#sa_merge_count').on('input', function () { setGlobal('mergeCount', Math.floor(Number(this.value))); });
+    $('#sa_keep_summaries').on('input', function () { setGlobal('keepSummaries', Math.max(0, Math.floor(Number(this.value)) || 0)); });
+    $('#sa_merge_prompt').on('input', function () { setGlobal('mergePrompt', this.value); });
+    $('#sa_merge_card').on('change', function () { setGlobal('mergeCard', this.checked); });
+    $('#sa_merge').on('click', () => consolidate());
     $('.sa-settings .inline-drawer-toggle').on('click', refreshPanel);
 
     // Shortcut in the wand menu next to the chat box.
