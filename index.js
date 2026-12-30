@@ -38,6 +38,7 @@ const DEFAULTS = {
     mergeCard: false,
     keepSummaries: 3,
     mergePrompt: DEFAULT_PROMPT,
+    model: '', // OpenRouter model ID for summaries; empty = the chat model
 };
 
 // Lorebook and naming are remembered per chat, so one story never writes into another's book.
@@ -241,6 +242,42 @@ function pickMessages(chat, { count, ignoreUser, from }) {
     return { available: eligible.length, picked, start, end };
 }
 
+// ---------- model request ----------
+
+let abortController; // cancels a request to the separate summarization model
+
+/** Sends to the chosen OpenRouter model (using the saved OpenRouter key), or to the chat model if none is set. */
+async function askModel(systemPrompt, prompt) {
+    const context = ctx();
+    const options = settings();
+    const model = options.model.trim();
+    const maxTokens = options.maxTokens > 0 ? options.maxTokens : null;
+    if (!model) return context.generateRaw({ systemPrompt, prompt, responseLength: maxTokens, trimNames: false });
+
+    abortController.signal.throwIfAborted();
+    const chatOptions = context.chatCompletionSettings;
+    const result = await context.ChatCompletionService.processRequest({
+        chat_completion_source: 'openrouter',
+        model,
+        messages: [
+            { role: 'system', content: context.substituteParams(systemPrompt) },
+            { role: 'user', content: prompt },
+        ],
+        max_tokens: maxTokens ?? chatOptions.openai_max_tokens,
+        temperature: Number(chatOptions.temp_openai),
+        stream: false,
+    }, {}, true, abortController.signal);
+    return result.content;
+}
+
+/** Suggestions for the model box, copied from SillyTavern's OpenRouter list (filled once OpenRouter has connected). */
+function fillModelList() {
+    const list = $('#sa_model_list').empty();
+    $('#model_openrouter_select option').each(function () {
+        if (this.value.includes('/')) list.append(new Option(this.textContent, this.value));
+    });
+}
+
 // ---------- UI feedback ----------
 
 let bannerTimer;
@@ -259,10 +296,13 @@ function banner(state, text) {
             <div class="menu_button sa-action">${state === 'working' ? 'Cancel' : 'OK'}</div>
         </div>`);
     const label = box.find('.sa-text').text(text);
+    if (state === 'working') abortController = new AbortController();
     box.find('.sa-action').on('click', (event) => {
         event.stopPropagation();
-        if (state === 'working') ctx().stopGeneration();
-        else box.remove();
+        if (state !== 'working') return box.remove();
+        abortController.abort();
+        // Only stop SillyTavern's own generation if the request went through it.
+        if (!settings().model.trim()) ctx().stopGeneration();
     });
     $('body').append(box);
 
@@ -315,7 +355,7 @@ async function summarize({ auto = false } = {}) {
         .replace(/\{\{user\}\}/gi, 'The user');
 
     running = true;
-    const what = `${auto ? 'Auto-summary' : 'Summary'}: sending ${messages.length} messages to the model...`;
+    const what = `${auto ? 'Auto-summary' : 'Summary'}: sending ${messages.length} messages to ${options.model.trim() || 'the model'}...`;
     banner('working', what);
     try {
         const background = [];
@@ -336,12 +376,7 @@ async function summarize({ auto = false } = {}) {
             request = `<background>\n${background.join('\n\n')}\n</background>\n\n<material>\n${request}\n</material>`;
         }
 
-        const raw = await context.generateRaw({
-            systemPrompt: background.length ? systemPrompt + BACKGROUND_NOTE : systemPrompt,
-            prompt: request,
-            responseLength: options.maxTokens > 0 ? options.maxTokens : null,
-            trimNames: false,
-        });
+        const raw = await askModel(background.length ? systemPrompt + BACKGROUND_NOTE : systemPrompt, request);
         const parsed = context.parseReasoningFromString(raw, { strict: false });
         const summary = String(parsed ? parsed.content : raw).trim();
         if (!summary) throw new Error('The model returned an empty summary.');
@@ -479,12 +514,7 @@ async function consolidate() {
             request = `<background>\n<character_card>\n${card}\n</character_card>\n</background>\n\n<material>\n${request}\n</material>`;
             systemPrompt += BACKGROUND_NOTE;
         }
-        const raw = await context.generateRaw({
-            systemPrompt,
-            prompt: request,
-            responseLength: options.maxTokens > 0 ? options.maxTokens : null,
-            trimNames: false,
-        });
+        const raw = await askModel(systemPrompt, request);
         const parsed = context.parseReasoningFromString(raw, { strict: false });
         const summary = stripHeading(String(parsed ? parsed.content : raw).trim());
         if (!summary) throw new Error('The model returned an empty summary.');
@@ -572,6 +602,8 @@ function refreshPanel() {
     $('#sa_from').val(options.from);
     $('#sa_card').prop('checked', options.includeCard);
     $('#sa_summaries').prop('checked', options.includeSummaries);
+    $('#sa_model').val(options.model);
+    fillModelList();
     $('#sa_max_tokens').val(options.maxTokens);
     $('#sa_prompt').val(options.prompt);
     $('#sa_merge_count').val(options.mergeCount);
@@ -637,6 +669,10 @@ function addPanel() {
           <input id="sa_prefix" class="text_pole" type="text" placeholder="TianYuan_Eastern">
           <label for="sa_suffix">Starting suffix (this chat)</label>
           <input id="sa_suffix" class="text_pole" type="text" placeholder="F">
+          <label for="sa_model">Summarization model (OpenRouter)</label>
+          <input id="sa_model" class="text_pole" type="text" list="sa_model_list" placeholder="Empty = same as chat">
+          <datalist id="sa_model_list"></datalist>
+          <small>Model ID such as google/gemini-2.5-flash. Uses your saved OpenRouter key. Also used for consolidating.</small>
           <label for="sa_max_tokens">Max reply tokens (0 = use your normal setting)</label>
           <input id="sa_max_tokens" class="text_pole" type="number" min="0" step="100">
           <label for="sa_prompt">Summary prompt</label>
@@ -673,6 +709,7 @@ function addPanel() {
     $('#sa_card').on('change', function () { setGlobal('includeCard', this.checked); });
     $('#sa_summaries').on('change', function () { setGlobal('includeSummaries', this.checked); });
     $('#sa_from').on('change', function () { setGlobal('from', this.value); });
+    $('#sa_model').on('input', function () { setGlobal('model', this.value.trim()); });
     $('#sa_max_tokens').on('input', function () { setGlobal('maxTokens', Math.floor(Number(this.value)) || 0); });
     $('#sa_prompt').on('input', function () { setGlobal('prompt', this.value); });
     $('#sa_reset').on('click', () => { setGlobal('prompt', DEFAULT_PROMPT); $('#sa_prompt').val(DEFAULT_PROMPT); });
